@@ -1,0 +1,5 @@
+python-telegram-bot==21.6
+telethon==1.36.0
+py-tgcalls
+yt-dlp
+aiohttp

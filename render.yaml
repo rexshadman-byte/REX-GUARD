@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: rex-vc-guard-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: API_ID
+        sync: false
+      - key: API_HASH
+        sync: false
+      - key: USER_SESSION
+        sync: false
+      - key: VC_CHAT_ID
+        value: "-1004344483261"
