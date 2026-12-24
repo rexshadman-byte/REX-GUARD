@@ -1,17 +1,14 @@
 services:
   - type: web
-    name: rex-vc-guard-bot
+    name: rex-guard-music-bot
     runtime: docker
     plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     envVars:
-      - key: BOT_TOKEN
-        sync: false
-      - key: API_ID
-        sync: false
-      - key: API_HASH
-        sync: false
-      - key: USER_SESSION
-        sync: false
-      - key: VC_CHAT_ID
-        value: "-1004344483261"
+      - key: PORT
+        value: "10000"
+      # টোকেন revoke করার পর Render Dashboard > Environment এ যোগ করুন:
+      # BOT_TOKEN, API_ID, API_HASH, USER_SESSION
+      # (এই ফাইলে কখনো টোকেন লিখবেন না)
