@@ -13,7 +13,7 @@ from pathlib import Path
 
 from aiohttp import web
 from pytgcalls import PyTgCalls
-from pytgcalls.types import MediaStream
+from pytgcalls.types import AudioQuality, MediaStream
 from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 from telethon import TelegramClient
@@ -39,6 +39,8 @@ USER_SESSION = os.getenv(
 WARN_MUTE_SECONDS = 300      # ওয়ার্নিং দিলে ৫ মিনিট মিউট
 WARN_LIMIT = 3               # ৩টা ওয়ার্নিং = ব্যান
 FILTER_REPLY_SECONDS = 60    # অটো রিপ্লাই কতক্ষণ থাকবে
+# গান আটকালে Render Environment-এ AUDIO_QUALITY=LOW দিন (HIGH / MEDIUM / LOW)
+QUALITY = getattr(AudioQuality, os.getenv("AUDIO_QUALITY", "MEDIUM").upper(), AudioQuality.MEDIUM)
 
 INBOX_TEXT = ("⚠️ দয়া করে কেউ ইনবক্সে যাবেন না। ইনবক্সে গিয়ে প্রতারিত হলে আমাদের "
               "কর্তৃপক্ষ দায়ী নয়। সবাই অ্যাডমিনের মাধ্যমে ডিল করবেন।")
@@ -365,7 +367,8 @@ class Player:
                 while self.action in (None, "replay"):
                     self.action, self.elapsed, self.paused = None, 0, False
                     self.done.clear()
-                    await self.call.play(VC_CHAT_ID, MediaStream(track["path"], video_flags=MediaStream.Flags.IGNORE))
+                    await self.call.play(VC_CHAT_ID, MediaStream(track["path"], audio_parameters=QUALITY,
+                                                                   video_flags=MediaStream.Flags.IGNORE))
                     await self.show_banner()
                     while not self.done.is_set():
                         try:
