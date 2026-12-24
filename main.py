@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import glob
 import json
 import os
@@ -30,13 +31,14 @@ PLAYLISTS_FILE = BASE_DIR / "playlists.json"
 WARN_FILE = BASE_DIR / "link_warnings.json"
 MOD_FILE = BASE_DIR / "mod_warnings.json"
 RULES_FILE = BASE_DIR / "rules.json"
+GROUP_STATE_FILE = BASE_DIR / "group_state.json"
 SESSION_FILE = BASE_DIR / "assistant_session.txt"
 AUDIO_DIR = BASE_DIR / "downloads"
 COOKIES_FILE = BASE_DIR / "cookies.txt"
 
 AUDIO_DIR.mkdir(exist_ok=True)
 
-# === Render Env / Fallback Configuration ===
+# === Environment / Fallback Configuration ===
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9028182424:AAH8L2DGtKVYOlUvpYFjfcoz8H2uZQQGFYc")
 VC_CHAT_ID = int(os.getenv("VC_CHAT_ID", "-1004344483261"))
 OWNER_IDS = {8574277447, 8889897444}
@@ -68,10 +70,21 @@ PROFANITY_PATTERNS = [
 PROFANITY_REGEX = re.compile("|".join(PROFANITY_PATTERNS), re.IGNORECASE)
 
 DEFAULT_RULES_TEXT = (
-    "1. কোনো লিংক বা ফরোয়ার্ড মেসেজ দেওয়া যাবে না।\n"
-    "2. অশ্লীল ভাষা/NSFW কন্টেন্ট সম্পূর্ণ নিষিদ্ধ (১০ মিনিট মিউট, এরপর ডাইরেক্ট ব্যান)।\n"
-    "3. অ্যাডমিন ও ওনারের নির্দেশ মেনে চলুন।"
+    "👑 REX SHADMAN • Rules: No links/forwards; no NSFW/abuse (10m mute→ban); respect VC & owner."
 )
+
+
+def load_cookies_from_env() -> None:
+    b64_val = os.getenv("YTDLP_COOKIES_B64", "").strip()
+    if not b64_val:
+        return
+    try:
+        raw = base64.b64decode(b64_val)
+        if raw:
+            COOKIES_FILE.write_bytes(raw)
+            print(f"[OK] Wrote cookies.txt from YTDLP_COOKIES_B64 ({len(raw)} bytes)")
+    except Exception as e:
+        print(f"[WARN] YTDLP_COOKIES_B64 decode failed: {e}")
 
 
 async def start_health_server() -> web.AppRunner:
@@ -171,6 +184,19 @@ def write_json(path: Path, data) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(path)
+
+
+def is_group_locked(chat_id: int) -> bool:
+    data = read_json(GROUP_STATE_FILE, {})
+    return bool(data.get(str(chat_id), False)) if isinstance(data, dict) else False
+
+
+def set_group_locked(chat_id: int, locked: bool) -> None:
+    data = read_json(GROUP_STATE_FILE, {})
+    if not isinstance(data, dict):
+        data = {}
+    data[str(chat_id)] = bool(locked)
+    write_json(GROUP_STATE_FILE, data)
 
 
 def get_rules_text(chat_id: int) -> str:
@@ -394,23 +420,32 @@ async def send_welcome_and_rules(bot, chat_id: int, user) -> None:
             welcome_msg = await bot.send_message(
                 chat_id=chat_id, text=caption, parse_mode="HTML", disable_web_page_preview=True
             )
-    except Exception:
-        welcome_msg = await bot.send_message(
-            chat_id=chat_id, text=caption, parse_mode="HTML", disable_web_page_preview=True
-        )
+    except Exception as e:
+        print(f"[WELCOME PHOTO FALLBACK] {e}")
+        try:
+            welcome_msg = await bot.send_message(
+                chat_id=chat_id, text=caption, parse_mode="HTML", disable_web_page_preview=True
+            )
+        except Exception as e2:
+            print(f"[WELCOME SEND ERR] {e2}")
 
     rules_text = get_rules_text(chat_id)
-    rules_msg = await bot.send_message(
-        chat_id=chat_id,
-        text=(
-            f"📌 {mention} এর জন্য <b>Group Rules</b>:\n"
-            f"{rules_text}\n\n"
-            "<i>(রুলস ৩ মিনিট পর অটো চলে যাবে)</i>"
-        ),
-        parse_mode="HTML",
-        disable_web_page_preview=True,
-    )
+    rules_msg = None
+    try:
+        rules_msg = await bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"📌 {mention} এর জন্য <b>Group Rules</b>:\n"
+                f"{rules_text}\n\n"
+                "<i>(রুলস ৩ মিনিট পর অটো চলে যাবে)</i>"
+            ),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+    except Exception as e:
+        print(f"[RULES SEND ERR] {e}")
 
+    print(f"[WELCOME] Sent to user={user.id} in chat={chat_id} (welcome_id={getattr(welcome_msg, 'message_id', None)})")
     if welcome_msg:
         asyncio.create_task(auto_delete_temp_message(bot, chat_id, welcome_msg.message_id, 1200.0))
     if rules_msg:
@@ -445,7 +480,7 @@ async def upsert_banner_card(bot, chat_id: int, track: dict, state: dict, replac
 
 def _yt_base_args() -> list[str]:
     args = ["yt-dlp", "--no-playlist"]
-    if COOKIES_FILE.exists():
+    if COOKIES_FILE.exists() and COOKIES_FILE.stat().st_size > 0:
         args += ["--cookies", str(COOKIES_FILE)]
     return args
 
@@ -594,6 +629,55 @@ async def enqueue_track(
         return pos
 
 
+async def group_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat = update.effective_chat
+    msg = update.effective_message
+    await delete_msg_safe(context.bot, chat.id, msg.message_id)
+    if not is_owner(update.effective_user.id if update.effective_user else None):
+        return
+
+    args = context.args or []
+    action = args[0].lower() if args else ""
+    if action not in ("on", "off"):
+        await send_notice_safe(context.bot, chat.id, "ব্যবহার: <code>/group off</code> বা <code>/group on</code>", delay=8.0)
+        return
+
+    if action == "off":
+        perms = ChatPermissions(can_send_messages=False)
+        try:
+            await context.bot.set_chat_permissions(chat_id=chat.id, permissions=perms)
+            set_group_locked(chat.id, True)
+            await send_notice_safe(
+                context.bot,
+                chat.id,
+                "🔒 <b>Group Locked!</b> এখন গ্রুপে মেসেজ পাঠানো বন্ধ। Owner <code>/group on</code> দিলে আবার চালু হবে।",
+                delay=0,
+            )
+        except Exception as e:
+            print(f"[GROUP OFF ERR] {e}")
+            await send_notice_safe(context.bot, chat.id, "❌ গ্রুপ লক করা যায়নি (বটের Admin permission চেক করুন)।", delay=10.0)
+    else:
+        perms = ChatPermissions(
+            can_send_messages=True,
+            can_send_audios=True,
+            can_send_documents=True,
+            can_send_photos=True,
+            can_send_videos=True,
+            can_send_video_notes=True,
+            can_send_voice_notes=True,
+            can_send_polls=True,
+            can_send_other_messages=True,
+            can_add_web_page_previews=True,
+        )
+        try:
+            await context.bot.set_chat_permissions(chat_id=chat.id, permissions=perms)
+            set_group_locked(chat.id, False)
+            await send_notice_safe(context.bot, chat.id, "🔓 <b>Group Unlocked!</b> আবার মেসেজ পাঠানো চালু হয়েছে।", delay=12.0)
+        except Exception as e:
+            print(f"[GROUP ON ERR] {e}")
+            await send_notice_safe(context.bot, chat.id, "❌ গ্রুপ আনলক করা যায়নি (বটের Admin permission চেক করুন)।", delay=10.0)
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await delete_msg_safe(context.bot, update.effective_chat.id, update.message.message_id)
     user = update.effective_user
@@ -610,6 +694,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             "• `/queue` — কিউ দেখুন\n"
             "• `/playlist save|add|play|list|del`\n"
             "• `/setrules <নিয়ম>`, `/rules`\n"
+            "• `/group off`, `/group on`\n"
             "• `/ban`, `/unban`, `/mute [time]`, `/unmute`, `/warn`, `/warnings`"
         ),
         reply_markup=InlineKeyboardMarkup(rows),
@@ -1058,6 +1143,10 @@ async def group_guard_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     if is_owner(user.id):
         return
 
+    if is_group_locked(chat.id):
+        await delete_msg_safe(context.bot, chat.id, msg.message_id)
+        return
+
     mention = user.mention_html()
     text = msg.text or msg.caption or ""
 
@@ -1454,6 +1543,7 @@ async def vc_worker_loop(
 async def main() -> None:
     global BOT_APP_REF
     runner = await start_health_server()
+    load_cookies_from_env()
     cleanup_downloads_dir()
 
     ff = ensure_ffmpeg_in_path()
@@ -1471,6 +1561,7 @@ async def main() -> None:
 
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, new_members_handler))
     app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("group", group_cmd))
     app.add_handler(CommandHandler("setrules", setrules_cmd))
     app.add_handler(CommandHandler("rules", rules_cmd))
     app.add_handler(CommandHandler("admin", admin_cmd))
