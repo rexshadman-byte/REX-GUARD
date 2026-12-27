@@ -8,6 +8,8 @@ import shutil
 import signal
 import subprocess
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from collections import defaultdict, deque
 from pathlib import Path
@@ -237,15 +239,27 @@ def prepare_cookies() -> None:
             COOKIES_FILE.write_bytes(base64.b64decode(b64))
     except Exception as e:
         print(f"[COOKIES WARN] {e}")
+    size = COOKIES_FILE.stat().st_size if COOKIES_FILE.is_file() else 0
+    print(f"[COOKIES] {size} bytes" if size else "[COOKIES] পাওয়া যায়নি")
 
 
 def ytdlp(args: list, timeout=180) -> subprocess.CompletedProcess:
-    cmd = ["yt-dlp", "--no-playlist", "--socket-timeout", "20"]
-    if COOKIES_FILE.is_file() and COOKIES_FILE.stat().st_size:
-        cmd += ["--cookies", str(COOKIES_FILE)]
+    base = ["yt-dlp", "--no-playlist", "--socket-timeout", "20"]
     if os.getenv("YTDLP_PROXY"):
-        cmd += ["--proxy", os.getenv("YTDLP_PROXY")]
-    return subprocess.run(cmd + args, capture_output=True, text=True, timeout=timeout)
+        base += ["--proxy", os.getenv("YTDLP_PROXY")]
+    cookies = []
+    if COOKIES_FILE.is_file() and COOKIES_FILE.stat().st_size:
+        cookies = ["--cookies", str(COOKIES_FILE)]
+    # YouTube "bot" বলে আটকালে অন্য player client দিয়ে আবার চেষ্টা (কিছু client কুকি নেয় না)
+    attempts = [cookies,
+                cookies + ["--extractor-args", "youtube:player_client=tv,web_safari,mweb"],
+                ["--extractor-args", "youtube:player_client=android_vr"]]
+    for extra in attempts:
+        proc = subprocess.run(base + extra + args, capture_output=True, text=True, timeout=timeout)
+        if not proc.returncode or "not a bot" not in (proc.stderr or ""):
+            break
+        print("[YT BOT CHECK] অন্যভাবে চেষ্টা হচ্ছে...")
+    return proc
 
 
 def search(query: str, limit=5, source="ytsearch") -> list:
@@ -286,6 +300,27 @@ def download(target: str) -> dict:
             "thumb": str(thumb) if thumb.exists() else None}
 
 
+def short_names(name: str) -> list:
+    """লম্বা YouTube টাইটেল ভেঙে ছোট ছোট সার্চ বানায়।"""
+    parts = [re.sub(r"(?i)\b(new|trending|song|official|video|lyrics?|status)\b|#\S+", " ", p)
+             for p in re.split(r"[।|()\[\]]| - ", name)]
+    parts = [" ".join(p.split()) for p in parts]
+    return list(dict.fromkeys(p for p in parts if len(p) > 5))[:3] or [name]
+
+
+def youtube_title(url: str) -> str | None:
+    """ডাউনলোড ব্লক হলেও YouTube লিংকের নাম সাধারণত পাওয়া যায়।"""
+    if "youtu" not in url:
+        return None
+    try:
+        api = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url, safe="")
+        with urllib.request.urlopen(api, timeout=10) as response:
+            return json.load(response).get("title")
+    except Exception as e:
+        print(f"[TITLE ERR] {e}")
+        return None
+
+
 def fetch(query: str, title: str | None = None) -> dict:
     """YouTube ব্যর্থ হলে SoundCloud থেকে চেষ্টা করে।"""
     is_url = query.startswith(("http://", "https://"))
@@ -293,8 +328,13 @@ def fetch(query: str, title: str | None = None) -> dict:
         return download(query if is_url else f"ytsearch1:{query}")
     except Exception as first:
         print(f"[YT FAIL] {first}")
-        name = title or (None if is_url else query)
-        for item in search(name, 5, "scsearch") if name else []:
+        name = title if title and title != query else (youtube_title(query) if is_url else query)
+        found = []
+        for part in short_names(name) if name else []:
+            found = search(part, 3, "scsearch")
+            if found:
+                break
+        for item in found:
             try:
                 return download(item["url"])
             except Exception as e:
