@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 import uuid
@@ -18,6 +19,7 @@ from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import Conflict
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 from telethon import TelegramClient
+from telethon.errors import AuthKeyDuplicatedError
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import DeleteParticipantHistoryRequest
 
@@ -33,10 +35,10 @@ VC_CHAT_ID = int(os.getenv("VC_CHAT_ID", "-1004344483261"))
 OWNER_IDS = {8574277447, 8889897444}
 API_ID = int(os.getenv("API_ID", "34686898"))
 API_HASH = os.getenv("API_HASH", "0388fdee383544ee20ccdac8d736b8a2")
-USER_SESSION = os.getenv(
-    "USER_SESSION",
-    "1BVtsOL0BuzNgBoKoetY3CDDyGyOV5Crt5ORMQhJbO6lvrgr1Aqr-GiYAM3bYv34y__Mu88Xzt3HcZYFDDePoB8-ntk2RlfTMORd40Pv0Cd0gpoD6iASfRnsJSkWMb6RAoGlv8rn0cE_pnuIfTfbojffCj6-qimFFMcCo6RqZHcvhd9Q8v91drQUEg-wbbGBmz_2I-Xhxdu2__0UV5hPFeY_5FCXVzhiluT7ETiwntF-PxA5tL31F7lNgASmx3qliR8ZclPe9v8KvNP9btGtOutBMYX2hFlbR9h1SdDKQY6FokEJ83W0zJ4g3zRK_kKXa2s0SrzTmq-1vgKt_2IW7TG7HO_0QP-s=",
-)
+# session কোডে রাখবেন না, শুধু Render Environment-এ দিন
+USER_SESSION = os.getenv("USER_SESSION", "")
+# ডিপ্লয়ের সময় পুরনো বট বন্ধ হওয়া পর্যন্ত অপেক্ষা (সেকেন্ড)
+STARTUP_DELAY = int(os.getenv("STARTUP_DELAY", "100"))
 
 WARN_MUTE_SECONDS = 300      # ওয়ার্নিং দিলে ৫ মিনিট মিউট
 WARN_LIMIT = 3               # ৩টা ওয়ার্নিং = ব্যান
@@ -197,6 +199,7 @@ def command(owner_only=True):
 
 # ---------------- MTProto কানেকশন ----------------
 CONNECT_LOCK = asyncio.Lock()
+SESSION_DEAD = "USER_SESSION বাতিল হয়ে গেছে, নতুন session দিন।"
 
 
 async def ensure_connected(client):
@@ -215,6 +218,10 @@ async def watchdog(client):
         await asyncio.sleep(10)
         try:
             await ensure_connected(client)
+        except AuthKeyDuplicatedError:
+            PLAYER.error = SESSION_DEAD
+            print(f"[MTPROTO ERR] {SESSION_DEAD}")
+            return
         except Exception as e:
             print(f"[MTPROTO ERR] {e!r}")
 
@@ -312,6 +319,7 @@ class Player:
         self.banner = None
         self.wake, self.done = asyncio.Event(), asyncio.Event()
         self.call = self.bot = self.client = None
+        self.ready, self.error = False, None
 
     def add(self, track, now=False):
         if now:
@@ -469,6 +477,10 @@ def who(update) -> str:
 
 async def play_now(update, context, query, label):
     chat_id = update.effective_chat.id
+    if PLAYER.error:
+        return await say(context.bot, chat_id, f"❌ মিউজিক বন্ধ: {esc(PLAYER.error)}", 30)
+    if not PLAYER.ready:
+        await say(context.bot, chat_id, "⏳ মিউজিক চালু হচ্ছে, গানটা একটু পরে বাজবে।", 15)
     status = await say(context.bot, chat_id, f"⏳ <b>{esc(label)}</b> লোড হচ্ছে...", 0)
     try:
         track = await asyncio.to_thread(fetch, query)
@@ -595,6 +607,8 @@ async def playlist_cmd(update, context):
 # ---------------- মেসেজ ডিলিট ----------------
 async def purge_user(bot, chat_id, user_id=None, message_id=None) -> None:
     """User account (Telethon) দিয়ে একজনের সব মেসেজ মোছে।"""
+    if not PLAYER.ready:
+        raise RuntimeError("userbot ready না")
     client = PLAYER.client
     await ensure_connected(client)
     if message_id:
@@ -1050,6 +1064,27 @@ async def on_error(update, context):
 
 
 # ---------------- চালু ----------------
+async def start_userbot(client, call):
+    """মিউজিক অ্যাকাউন্ট আলাদা চালু হয়; এটা ব্যর্থ হলেও গার্ড চলতে থাকে।"""
+    try:
+        await asyncio.sleep(STARTUP_DELAY)
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise RuntimeError(SESSION_DEAD)
+        await client.get_dialogs()  # group entity cache
+        await call.start()
+        PLAYER.ready = True
+        spawn(watchdog(client))
+        print("[OK] Music online")
+        await PLAYER.run()
+    except Exception as e:
+        PLAYER.ready = False
+        PLAYER.error = SESSION_DEAD if isinstance(e, AuthKeyDuplicatedError) else str(e)[:200]
+        print(f"[USERBOT ERR] {e!r}")
+        for owner in OWNER_IDS:
+            await say(PLAYER.bot, owner, f"⚠️ মিউজিক বন্ধ: {esc(PLAYER.error)}", 0)
+
+
 async def health_server():
     app = web.Application()
 
@@ -1110,21 +1145,22 @@ async def main():
             if PLAYER.elapsed >= 3:
                 PLAYER.done.set()
 
-    await client.connect()
-    if not await client.is_user_authorized():
-        raise RuntimeError("USER_SESSION বাতিল হয়ে গেছে, নতুন session দিন।")
-    await client.get_dialogs()  # group entity cache
-    await call.start()
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
 
     async with app:
         # allowed_updates না দিলে বাটনের আপডেট বাদ পড়তে পারে
         await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         await app.start()
-        spawn(watchdog(client))
-        print("[OK] Guard + Music online")
+        print("[OK] Guard online")
+        userbot = spawn(start_userbot(client, call))
         try:
-            await PLAYER.run()
+            await stop.wait()  # Render SIGTERM দিলে ঠিকভাবে বন্ধ হবে
         finally:
+            userbot.cancel()
+            await client.disconnect()
             await app.updater.stop()
             await app.stop()
 
