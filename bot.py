@@ -15,9 +15,11 @@ from aiohttp import web
 from pytgcalls import PyTgCalls
 from pytgcalls.types import AudioQuality, MediaStream
 from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import Conflict
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 from telethon import TelegramClient
 from telethon.sessions import StringSession
+from telethon.tl.functions.channels import DeleteParticipantHistoryRequest
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.getenv("DATA_DIR", str(BASE_DIR)))
@@ -39,6 +41,9 @@ USER_SESSION = os.getenv(
 WARN_MUTE_SECONDS = 300      # ওয়ার্নিং দিলে ৫ মিনিট মিউট
 WARN_LIMIT = 3               # ৩টা ওয়ার্নিং = ব্যান
 FILTER_REPLY_SECONDS = 60    # অটো রিপ্লাই কতক্ষণ থাকবে
+WELCOME_SECONDS = 10         # ওয়েলকাম কতক্ষণ থাকবে
+BRAND = "REX SHADMAN"
+LINE = "━━━━━━━━━━━━━━━━"
 # গান আটকালে Render Environment-এ AUDIO_QUALITY=LOW দিন (HIGH / MEDIUM / LOW)
 QUALITY = getattr(AudioQuality, os.getenv("AUDIO_QUALITY", "MEDIUM").upper(), AudioQuality.MEDIUM)
 
@@ -60,7 +65,7 @@ def load_db() -> dict:
     data.setdefault("playlists", {})
     data.setdefault("rules", "• লিংক/ফরোয়ার্ড নিষেধ\n• গালি/NSFW নিষেধ\n• অ্যাডমিন ছাড়া ডিল করবেন না")
     cfg = data.setdefault("cfg", {})
-    for key in ("links", "forward", "badword", "filters", "flood", "welcome"):
+    for key in ("links", "forward", "badword", "filters", "flood", "welcome", "clean"):
         cfg.setdefault(key, True)
     cfg.setdefault("locked", False)
     return data
@@ -118,6 +123,13 @@ async def delete(bot, chat_id, message_id):
         pass
 
 
+def expire(bot, chat_id, message_id, ttl):
+    async def later():
+        await asyncio.sleep(ttl)
+        await delete(bot, chat_id, message_id)
+    spawn(later())
+
+
 async def say(bot, chat_id, text, ttl: float = 10, markup=None):
     try:
         msg = await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup,
@@ -126,10 +138,7 @@ async def say(bot, chat_id, text, ttl: float = 10, markup=None):
         print(f"[SEND ERR] {e}")
         return None
     if ttl:
-        async def later():
-            await asyncio.sleep(ttl)
-            await delete(bot, chat_id, msg.message_id)
-        spawn(later())
+        expire(bot, chat_id, msg.message_id, ttl)
     return msg
 
 
@@ -186,6 +195,30 @@ def command(owner_only=True):
     return wrap
 
 
+# ---------------- MTProto কানেকশন ----------------
+CONNECT_LOCK = asyncio.Lock()
+
+
+async def ensure_connected(client):
+    """কানেকশন কেটে গেলে আবার জোড়া লাগায় (MTProto client not connected ফিক্স)।"""
+    async with CONNECT_LOCK:
+        if client.is_connected():
+            return
+        print("[MTPROTO] reconnecting...")
+        await asyncio.wait_for(client.connect(), 30)
+        if not await client.is_user_authorized():
+            raise RuntimeError("USER_SESSION বাতিল হয়ে গেছে, নতুন session দিন।")
+
+
+async def watchdog(client):
+    while True:
+        await asyncio.sleep(10)
+        try:
+            await ensure_connected(client)
+        except Exception as e:
+            print(f"[MTPROTO ERR] {e!r}")
+
+
 # ---------------- ডাউনলোড ----------------
 def prepare_cookies() -> None:
     try:
@@ -229,12 +262,13 @@ def download(target: str) -> dict:
     folder = AUDIO_DIR / uuid.uuid4().hex[:10]  # প্রতি গানের আলাদা ফোল্ডার
     folder.mkdir(parents=True)
     try:
-        proc = ytdlp(["-f", "bestaudio/best", "--max-filesize", "80M", "--write-thumbnail",
-                      "--convert-thumbnails", "jpg", "--print-json",
-                      "-o", str(folder / "track.%(ext)s"), target])
-        audio = [p for p in folder.glob("track.*") if p.suffix not in (".jpg", ".webp", ".png", ".part")]
+        proc = ytdlp(["-f", "bestaudio/best", "--max-filesize", "100M", "--match-filter", "!is_live",
+                      "--write-thumbnail", "--convert-thumbnails", "jpg", "--print-json",
+                      "-o", str(folder / "track.%(ext)s"), target], 300)
+        audio = [p for p in folder.glob("track.*")
+                 if p.suffix not in (".jpg", ".jpeg", ".webp", ".png", ".part", ".ytdl")]
         if proc.returncode or not audio:
-            raise RuntimeError((proc.stderr or "ফাইল পাওয়া যায়নি").strip()[-600:])
+            raise RuntimeError((proc.stderr or "ফাইল পাওয়া যায়নি (লাইভ বা ১০০MB-এর বড় হতে পারে)").strip()[-600:])
         info = json.loads(proc.stdout.strip().splitlines()[-1])
     except Exception:
         shutil.rmtree(folder, ignore_errors=True)
@@ -277,7 +311,7 @@ class Player:
         self.elapsed = 0
         self.banner = None
         self.wake, self.done = asyncio.Event(), asyncio.Event()
-        self.call = self.bot = None
+        self.call = self.bot = self.client = None
 
     def add(self, track, now=False):
         if now:
@@ -287,66 +321,99 @@ class Player:
             self.queue.append(track)
         self.wake.set()
 
-    def control(self, action):
+    def control(self, action) -> bool:
         if action == "stop":
             for t in self.queue:
                 forget(t)
             self.queue.clear()
-        if self.current:
-            self.action = action
-            self.done.set()
+        if not self.current:
+            return False
+        self.action = action
+        self.done.set()
+        return True
 
-    async def toggle_pause(self):
-        if not self.current or not self.call:
-            return
+    async def toggle_pause(self) -> str:
+        if not self.current:
+            return "এখন কিছু বাজছে না।"
         try:
-            await (self.call.resume if self.paused else self.call.pause)(VC_CHAT_ID)
+            await ensure_connected(self.client)
+            method = self.call.resume if self.paused else self.call.pause
+            await asyncio.wait_for(method(VC_CHAT_ID), 15)
             self.paused = not self.paused
+            return "⏸ Paused" if self.paused else "▶️ Resumed"
         except Exception as e:
-            print(f"[PAUSE ERR] {e}")
+            print(f"[PAUSE ERR] {e!r}")
+            return "❌ করা যায়নি, আবার চেষ্টা করুন।"
+
+    def progress(self):
+        total = self.current["duration"]
+        pos = min(13, int(self.elapsed / total * 14)) if total else 0
+        return "▬" * pos + "🔘" + "▬" * (13 - pos)
 
     def caption(self):
         t = self.current
         if not t:
             return "🎵 এখন কিছু বাজছে না।"
-        return (f"{'⏸ PAUSED' if self.paused else '🎶 NOW PLAYING'}\n\n"
-                f"▸ Title : {esc(t['title'])}\n▸ Time : {fmt(self.elapsed)} / {fmt(t['duration'])}\n"
-                f"▸ Requested by : {esc(t['by'])}\n▸ Next in Queue : {len(self.queue)}")
+        return (f"{'⏸ <b>PAUSED</b>' if self.paused else '🎶 <b>NOW PLAYING</b>'}\n{LINE}\n"
+                f"🎧 <b>{esc(t['title'][:200])}</b>\n\n{self.progress()}\n"
+                f"<code>{fmt(self.elapsed)} / {fmt(t['duration'])}</code>\n\n"
+                f"👤 Requested by: {esc(t['by'])}\n📜 Queue: {len(self.queue)}  •  "
+                f"🔁 Loop: {'ON' if self.loop else 'OFF'}\n{LINE}\n✨ <i>{BRAND}</i>")
 
     def keyboard(self):
         b = InlineKeyboardButton
         return InlineKeyboardMarkup([
-            [b("▷" if self.paused else "❚❚", callback_data="vc:pause"), b("↻", callback_data="vc:replay"),
-             b("⏭ Next", callback_data="vc:skip"), b("⏹", callback_data="vc:stop")],
+            [b("▶️" if self.paused else "⏸", callback_data="vc:pause"), b("↻", callback_data="vc:replay"),
+             b("⏭", callback_data="vc:skip"), b("⏹", callback_data="vc:stop")],
             [b("🔄 Refresh", callback_data="vc:refresh"), b("📜 Queue", callback_data="vc:queue"),
-             b("CLOSE", callback_data="vc:close")],
+             b("✖️ Close", callback_data="vc:close")],
         ])
 
     def queue_text(self):
-        lines = ["📜 <b>Queue</b>"]
+        lines = ["📜 <b>Queue</b>", LINE]
         if self.current:
-            lines.append(f"▶️ {esc(self.current['title'])}")
-        lines += [f"{i}. {esc(t['title'])}" for i, t in enumerate(self.queue[:15], 1)] or ["• কিউ খালি।"]
+            lines.append(f"▶️ {esc(self.current['title'][:80])}")
+        lines += [f"{i}. {esc(t['title'][:80])}" for i, t in enumerate(self.queue[:15], 1)] or ["• কিউ খালি।"]
         return "\n".join(lines)
+
+    async def drop_banner(self):
+        if self.banner:
+            await delete(self.bot, *self.banner)
+            self.banner = None
 
     async def show_banner(self):
         chat_id, t = self.current["chat"], self.current
-        if self.banner:
-            await delete(self.bot, *self.banner)
-        try:
-            if t.get("thumb"):
+        await self.drop_banner()
+        msg = None
+        if t.get("thumb"):
+            try:
                 with open(t["thumb"], "rb") as photo:
                     msg = await self.bot.send_photo(chat_id, photo, caption=self.caption(),
                                                     parse_mode="HTML", reply_markup=self.keyboard())
-            else:
-                msg = await say(self.bot, chat_id, self.caption(), 0, self.keyboard())
-            self.banner = (chat_id, msg.message_id) if msg else None
-        except Exception as e:
-            print(f"[BANNER ERR] {e}")
+            except Exception as e:
+                print(f"[BANNER ERR] {e}")
+        if not msg:
+            msg = await say(self.bot, chat_id, self.caption(), 0, self.keyboard())
+        self.banner = (chat_id, msg.message_id) if msg else None
+
+    async def start_stream(self, path):
+        """প্লে ব্যর্থ হলে কল ছেড়ে, রিকানেক্ট করে একবার আবার চেষ্টা করে।"""
+        stream = MediaStream(path, audio_parameters=QUALITY, video_flags=MediaStream.Flags.IGNORE)
+        for attempt in (1, 2):
+            try:
+                await ensure_connected(self.client)
+                await asyncio.wait_for(self.call.play(VC_CHAT_ID, stream), 45)
+                return
+            except Exception as e:
+                print(f"[PLAY TRY {attempt}] {e!r}")
+                if attempt == 2:
+                    raise
+                await self.leave()
+                await asyncio.sleep(2)
 
     async def leave(self):
         try:
-            await self.call.leave_call(VC_CHAT_ID)
+            await asyncio.wait_for(self.call.leave_call(VC_CHAT_ID), 15)
         except Exception:
             pass
 
@@ -367,32 +434,29 @@ class Player:
                 while self.action in (None, "replay"):
                     self.action, self.elapsed, self.paused = None, 0, False
                     self.done.clear()
-                    await self.call.play(VC_CHAT_ID, MediaStream(track["path"], audio_parameters=QUALITY,
-                                                                   video_flags=MediaStream.Flags.IGNORE))
+                    await self.start_stream(track["path"])
                     await self.show_banner()
                     while not self.done.is_set():
                         try:
                             await asyncio.wait_for(self.done.wait(), 1)
                         except asyncio.TimeoutError:
                             self.elapsed += 0 if self.paused else 1
-                            if track["duration"] and self.elapsed > track["duration"] + 5:
+                            if self.elapsed > (track["duration"] or 10800) + 5:
                                 break
                     if self.action != "replay":
                         break
                 finished = True
             except Exception as e:
-                print(f"[PLAY ERR] {e}")
-                await say(self.bot, track["chat"], f"❌ <b>{esc(track['title'])}</b> বাজানো যায়নি।\n"
-                          f"<code>{esc(str(e)[-300:])}</code>", 30)
+                print(f"[PLAY ERR] {e!r}")
+                await say(self.bot, track["chat"], f"❌ <b>{esc(track['title'][:100])}</b> বাজানো যায়নি।\n"
+                          f"<code>{esc((str(e) or type(e).__name__)[-300:])}</code>", 30)
             forget(track)
             self.current = None
             if finished and self.loop and self.action != "stop":
                 self.queue.append(track)
             if self.action == "stop" or not self.queue:
                 await self.leave()
-                if self.banner:
-                    await delete(self.bot, *self.banner)
-                    self.banner = None
+                await self.drop_banner()
 
 
 PLAYER: Player | None = None
@@ -403,19 +467,36 @@ def who(update) -> str:
     return (update.effective_user.first_name if update.effective_user else None) or "Admin"
 
 
-@command()
-async def play_cmd(update, context):
-    chat_id, query = update.effective_chat.id, " ".join(context.args)
-    if not query:
-        return await say(context.bot, chat_id, "ব্যবহার: <code>/play গানের নাম</code>")
-    status = await say(context.bot, chat_id, f"⏳ <b>{esc(query)}</b> লোড হচ্ছে...", 0)
+async def play_now(update, context, query, label):
+    chat_id = update.effective_chat.id
+    status = await say(context.bot, chat_id, f"⏳ <b>{esc(label)}</b> লোড হচ্ছে...", 0)
     try:
         track = await asyncio.to_thread(fetch, query)
         PLAYER.add(dict(track, by=who(update), chat=chat_id), now=True)
     except Exception as e:
-        await say(context.bot, chat_id, f"❌ গান নামানো যায়নি:\n<code>{esc(str(e)[-300:])}</code>", 30)
+        await say(context.bot, chat_id, f"❌ নামানো যায়নি:\n<code>{esc(str(e)[-300:])}</code>", 30)
     if status:
         await delete(context.bot, chat_id, status.message_id)
+
+
+@command()
+async def play_cmd(update, context):
+    query = " ".join(context.args)
+    if not query:
+        return await say(context.bot, update.effective_chat.id, "ব্যবহার: <code>/play গানের নাম</code>")
+    await play_now(update, context, query, query)
+
+
+@command()
+async def link_cmd(update, context):
+    """/link URL  বা লিংকওয়ালা মেসেজে রিপ্লাই দিয়ে /link"""
+    reply = update.effective_message.reply_to_message
+    source = " ".join(context.args) or ((reply.text or reply.caption or "") if reply else "")
+    found = re.search(r"(https?://\S+|(?:www\.|youtu\.be/|youtube\.com/|m\.youtube\.com/)\S+)", source)
+    if not found:
+        return await say(context.bot, update.effective_chat.id, "ব্যবহার: <code>/link https://youtu.be/...</code>")
+    url = found[1] if found[1].startswith("http") else f"https://{found[1]}"
+    await play_now(update, context, url, "লিংক")
 
 
 @command()
@@ -509,6 +590,57 @@ async def playlist_cmd(update, context):
         return await say(context.bot, chat_id, "<code>/playlist save|add|play|del নাম গান</code>")
     save_db()
     await say(context.bot, chat_id, "✅ হয়ে গেছে।", 5)
+
+
+# ---------------- মেসেজ ডিলিট ----------------
+async def purge_user(bot, chat_id, user_id=None, message_id=None) -> None:
+    """User account (Telethon) দিয়ে একজনের সব মেসেজ মোছে।"""
+    client = PLAYER.client
+    await ensure_connected(client)
+    if message_id:
+        found = await client.get_messages(chat_id, ids=message_id)
+        participant = await found.get_input_sender()
+    else:
+        try:
+            participant = await client.get_input_entity(user_id)
+        except ValueError:
+            await client.get_participants(chat_id)
+            participant = await client.get_input_entity(user_id)
+    channel = await client.get_input_entity(chat_id)
+    while (await client(DeleteParticipantHistoryRequest(channel, participant))).offset > 0:
+        pass
+
+
+@command()
+async def delete_cmd(update, context):
+    """রিপ্লাই + /del  |  রিপ্লাই + /delete all  |  /delete all USER_ID"""
+    msg, bot, chat = update.effective_message, context.bot, update.effective_chat
+    if chat.type == "private":
+        return await say(bot, chat.id, "এই কমান্ড গ্রুপে দিন।")
+    name = msg.text.split()[0][1:].split("@")[0].lower()
+    args = [a.lower() for a in context.args]
+    everything = name == "deleteall" or "all" in args
+    reply = msg.reply_to_message
+    if not everything:
+        if not reply:
+            return await say(bot, chat.id, "যে মেসেজ মুছবেন সেটায় রিপ্লাই দিয়ে <code>/del</code> দিন।")
+        return await delete(bot, chat.id, reply.message_id)
+
+    uid = next((int(a) for a in args if a.isdigit()), None)
+    if reply:
+        sender = reply.sender_chat or reply.from_user
+        uid = sender.id
+    if not uid:
+        return await say(bot, chat.id, "রিপ্লাই দিয়ে অথবা <code>/delete all USER_ID</code> লিখুন।")
+    if uid == chat.id or await is_admin(bot, chat.id, uid):
+        return await say(bot, chat.id, "⛔ অ্যাডমিনের সব মেসেজ মোছা যাবে না।")
+    try:
+        await purge_user(bot, chat.id, uid, reply.message_id if reply else None)
+        text = f"🧹 <code>{uid}</code> এর সব মেসেজ মুছে দেওয়া হলো।"
+    except Exception as e:
+        print(f"[PURGE ERR] {e!r}")
+        text = "❌ করা যায়নি। গান বাজানোর অ্যাকাউন্টটাকে গ্রুপে <b>Delete messages</b> সহ Admin করুন।"
+    await say(bot, chat.id, text)
 
 
 # ---------------- মডারেশন ----------------
@@ -727,19 +859,43 @@ async def guard(update: Update, context):
             return await remove(f"{mention}\n{esc(reply)}", FILTER_REPLY_SECONDS)
 
 
-async def welcome(update, context):
-    if not DB["cfg"]["welcome"]:
-        return
-    for member in update.effective_message.new_chat_members:
-        if not member.is_bot:
-            await say(context.bot, update.effective_chat.id,
-                      f"👑 <b>WELCOME TO REX SHADMAN API COMMUNITY</b>\n\n▸ {member.mention_html()}\n"
-                      f"▸ ID: <code>{member.id}</code>\n\n📌 <b>Rules</b>\n{esc(DB['rules'])}", 180)
+# ---------------- ওয়েলকাম ও সার্ভিস মেসেজ ----------------
+async def send_welcome(bot, chat_id, member):
+    rules = DB["rules"]
+    if len(rules) > 600:
+        rules = rules[:600] + "…"
+    text = (f"👑 <b>WELCOME TO {BRAND} API COMMUNITY</b>\n{LINE}\n"
+            f"🌟 {member.mention_html()}\n🆔 User ID: <code>{member.id}</code>\n\n"
+            f"💐 আমাদের সাথে জয়েন করার জন্য ধন্যবাদ!\nসকল নিয়মকানুন মেনে চলবেন।\n\n"
+            f"📌 <b>Rules</b>\n{esc(rules)}\n{LINE}\n✨ <i>By {BRAND}</i>")
+    msg = None
+    try:
+        photos = await bot.get_user_profile_photos(member.id, limit=1)
+        if photos.photos:
+            msg = await bot.send_photo(chat_id, photos.photos[0][-1].file_id, caption=text, parse_mode="HTML")
+    except Exception as e:
+        print(f"[WELCOME PHOTO] {e}")
+    if msg:
+        expire(bot, chat_id, msg.message_id, WELCOME_SECONDS)
+    else:  # প্রোফাইল ছবি না থাকলে বা hide করা থাকলে
+        await say(bot, chat_id, text, WELCOME_SECONDS)
+
+
+async def service(update, context):
+    """joined / left / pinned ইত্যাদি লেখা মুছে দেয়।"""
+    msg, chat, bot = update.effective_message, update.effective_chat, context.bot
+    if DB["cfg"]["clean"]:
+        await delete(bot, chat.id, msg.message_id)
+    if DB["cfg"]["welcome"]:
+        for member in msg.new_chat_members or []:
+            if not member.is_bot:
+                await send_welcome(bot, chat.id, member)
 
 
 # ---------------- অ্যাডমিন প্যানেল ----------------
 TOGGLES = {"links": "🔗 লিংক", "forward": "↪️ ফরোয়ার্ড", "badword": "🤬 গালি",
-           "filters": "🧩 অটো রিপ্লাই", "flood": "🌊 ফ্লাড", "welcome": "👋 ওয়েলকাম"}
+           "filters": "🧩 অটো রিপ্লাই", "flood": "🌊 ফ্লাড", "welcome": "👋 ওয়েলকাম",
+           "clean": "🧹 Join/Left মোছা"}
 
 
 def panel():
@@ -754,8 +910,8 @@ def panel():
         [b(f"🔁 Loop {'ON' if PLAYER.loop else 'OFF'}", callback_data="adm:loop"),
          b("📜 Queue", callback_data="adm:queue")],
     ]
-    now = esc(PLAYER.current["title"]) if PLAYER.current else "কিছু না"
-    return (f"🛠 <b>Admin Panel</b>\n▸ বাজছে: {now}\n▸ কিউ: {len(PLAYER.queue)}\n"
+    now = esc(PLAYER.current["title"][:80]) if PLAYER.current else "কিছু না"
+    return (f"🛠 <b>{BRAND} Admin Panel</b>\n{LINE}\n▸ বাজছে: {now}\n▸ কিউ: {len(PLAYER.queue)}\n"
             f"▸ ফিল্টার: {len(DB['filters'])}"), InlineKeyboardMarkup(rows)
 
 
@@ -788,42 +944,65 @@ async def private_input(update, context):
 
 @command(owner_only=False)
 async def start_cmd(update, context):
-    text = ("👑 <b>REX Guard + Music</b>\n\n🎵 /search গান\n📌 /rules")
+    text = f"👑 <b>{BRAND} Guard + Music</b>\n{LINE}\n🎵 /search গান\n📌 /rules"
     if is_owner_msg(update):
-        text += ("\n\n<b>Owner</b>\n/admin\n/play /pick /add /pause /resume /skip /stop /loop /queue /clearq\n"
+        text += ("\n\n<b>Owner</b>\n/admin\n/play /link /pick /add /pause /resume /skip /stop /loop /queue /clearq\n"
                  "/playlist save|add|play|list|del\n/warn /unwarn /warnings /mute /unmute /kick /ban /unban\n"
-                 "/filter /filters /delfilter\n/setrules /group on|off")
+                 "/del /dlt /delete all\n/filter /filters /delfilter\n/setrules /group on|off")
     await say(context.bot, update.effective_chat.id, text, 60)
+
+
+async def answer(q, text=None, alert=False):
+    try:
+        await q.answer(text, show_alert=alert)
+    except Exception as e:
+        print(f"[ANSWER ERR] {e}")
 
 
 async def buttons(update, context):
     q, bot = update.callback_query, context.bot
     if q.from_user.id not in OWNER_IDS and not await is_admin(bot, VC_CHAT_ID, q.from_user.id):
-        return await q.answer("⛔ Admin only", show_alert=True)
-    await q.answer()
+        return await answer(q, "⛔ Admin only", True)
+    if not q.message:
+        return await answer(q)
     chat_id, data = q.message.chat.id, q.data
 
     if data.startswith("pick:"):
         _, token, index = data.split(":")
-        if token in PICKS:
-            track = PICKS.pop(token)[int(index)]
-            PLAYER.add(dict(track, by=q.from_user.first_name, chat=chat_id))
-            await say(bot, chat_id, f"➕ কিউতে: <b>{esc(track['title'])}</b>")
-        return await delete(bot, chat_id, q.message.message_id)
+        if token not in PICKS:
+            await answer(q, "তালিকাটা পুরনো, আবার /pick দিন।", True)
+            return await delete(bot, chat_id, q.message.message_id)
+        track = PICKS.pop(token)[int(index)]
+        await answer(q, "⏳ লোড হচ্ছে...")
+        await delete(bot, chat_id, q.message.message_id)
+        PLAYER.add(dict(track, by=q.from_user.first_name, chat=chat_id), now=True)  # সাথে সাথে বাজবে
+        return await say(bot, chat_id, f"⏳ <b>{esc(track['title'])}</b> চালু হচ্ছে...", 8)
 
     area, action, *rest = data.split(":")
+    owner_actions = ("t", "lock", "addf", "rules", "listf", "del", "reset")
+    if action in owner_actions and q.from_user.id not in OWNER_IDS:
+        return await answer(q, "⛔ Owner only", True)
+
+    # আগে answer, তাহলে বাটনে লোডিং ঘুরবে না
     if action == "pause":
-        await PLAYER.toggle_pause()
+        await answer(q, "⏳")
+        result = await PLAYER.toggle_pause()
+        if result.startswith("❌"):
+            await say(bot, chat_id, result, 8)
     elif action in ("skip", "stop", "replay"):
-        PLAYER.control(action)
-    elif action == "queue":
+        worked = PLAYER.control(action)
+        await answer(q, "✅ হয়ে গেছে" if worked else "এখন কিছু বাজছে না।")
+        if action != "stop" or area == "adm":
+            await asyncio.sleep(1)
+    else:
+        await answer(q, "✅")
+
+    if action == "queue":
         return await say(bot, chat_id, PLAYER.queue_text(), 15)
-    elif action == "close":
+    if action == "close":
         return await delete(bot, chat_id, q.message.message_id)
-    elif action == "loop":
+    if action == "loop":
         PLAYER.loop = not PLAYER.loop
-    elif q.from_user.id not in OWNER_IDS:
-        return await say(bot, chat_id, "⛔ Owner only", 5)
     elif action == "t" and rest[0] in TOGGLES:
         DB["cfg"][rest[0]] = not DB["cfg"][rest[0]]
         save_db()
@@ -853,7 +1032,6 @@ async def buttons(update, context):
         save_db()
         await say(bot, chat_id, "♻️ সব ওয়ার্নিং রিসেট।", 5)
 
-    await asyncio.sleep(0.3)
     text, markup = panel() if area == "adm" else (PLAYER.caption(), PLAYER.keyboard())
     try:
         if q.message.photo:
@@ -861,11 +1039,14 @@ async def buttons(update, context):
         else:
             await q.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
     except Exception:
-        pass  # লেখা না বদলালে Telegram error দেয়
+        pass  # লেখা না বদলালে বা মেসেজ মুছে গেলে Telegram error দেয়
 
 
 async def on_error(update, context):
-    print(f"[BOT ERR] {context.error!r}")
+    if isinstance(context.error, Conflict):
+        print("[CONFLICT] একই BOT_TOKEN দিয়ে আরেকটা বট চলছে! সেটা বন্ধ করুন।")
+    else:
+        print(f"[BOT ERR] {context.error!r}")
 
 
 # ---------------- চালু ----------------
@@ -885,12 +1066,13 @@ async def health_server():
 def build_app() -> Application:
     # concurrent_updates: গান নামানোর সময়ও গার্ড থেমে থাকবে না
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
-    app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, welcome))
+    app.add_handler(MessageHandler(filters.StatusUpdate.ALL, service))
     commands = {
-        "start": start_cmd, "admin": admin_cmd, "play": play_cmd, "add": add_cmd, "pick": pick_cmd,
-        "search": search_cmd, "queue": queue_cmd, "playlist": playlist_cmd, "group": group_cmd,
-        "filter": filter_cmd, "delfilter": delfilter_cmd, "filters": filters_cmd,
+        "start": start_cmd, "admin": admin_cmd, "play": play_cmd, "link": link_cmd, "add": add_cmd,
+        "pick": pick_cmd, "search": search_cmd, "queue": queue_cmd, "playlist": playlist_cmd,
+        "group": group_cmd, "filter": filter_cmd, "delfilter": delfilter_cmd, "filters": filters_cmd,
         "setrules": setrules_cmd, "rules": rules_cmd,
+        ("del", "dlt", "delet", "delete", "deleteall"): delete_cmd,
         ("pause", "resume", "skip", "stop", "loop", "clearq"): music_cmd,
         ("warn", "warns", "warnings", "unwarn", "mute", "unmute", "kick", "ban", "unban"): mod_cmd,
     }
@@ -916,15 +1098,17 @@ async def main():
     app = build_app()
     PLAYER.bot = app.bot
 
-    client = TelegramClient(StringSession(re.sub(r"\s+", "", USER_SESSION)), API_ID, API_HASH)
+    client = TelegramClient(StringSession(re.sub(r"\s+", "", USER_SESSION)), API_ID, API_HASH,
+                            connection_retries=10, retry_delay=3, auto_reconnect=True)
     call = PyTgCalls(client)
-    PLAYER.call = call
+    PLAYER.call, PLAYER.client = call, client
 
     @call.on_update()
     async def on_call_update(_, update):
-        # শুধু গান শেষ হলেই পরেরটা; অন্য আপডেটে গান কাটবে না
-        if type(update).__name__ in ("StreamEnded", "StreamAudioEnded") and update.chat_id == VC_CHAT_ID:
-            PLAYER.done.set()
+        # শুধু গান শেষ হলেই পরেরটা; আগের গানের দেরিতে আসা সিগন্যাল বাদ
+        if type(update).__name__ == "StreamEnded" and update.chat_id == VC_CHAT_ID:
+            if PLAYER.elapsed >= 3:
+                PLAYER.done.set()
 
     await client.connect()
     if not await client.is_user_authorized():
@@ -933,8 +1117,10 @@ async def main():
     await call.start()
 
     async with app:
-        await app.updater.start_polling(drop_pending_updates=True)
+        # allowed_updates না দিলে বাটনের আপডেট বাদ পড়তে পারে
+        await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
         await app.start()
+        spawn(watchdog(client))
         print("[OK] Guard + Music online")
         try:
             await PLAYER.run()
