@@ -33,7 +33,7 @@ COOKIES_FILE = BASE_DIR / "cookies.txt"
 DB_FILE = DATA_DIR / "bot_data.json"
 
 # === টেস্ট শেষে সব রিভোক করে Render Environment-এ নতুনগুলো দিন ===
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9028182424:AAH8L2DGtKVYOlUvpYFjfcoz8H2uZQQGFYc")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9028182424:AAHn0_t5VqwWTbJk2_zOdmzac0zZ_BzUxM4")
 VC_CHAT_ID = int(os.getenv("VC_CHAT_ID", "-1004344483261"))
 OWNER_IDS = {8574277447, 8889897444}
 API_ID = int(os.getenv("API_ID", "34686898"))
@@ -700,6 +700,44 @@ async def playlist_cmd(update, context):
 
 
 # ---------------- মেসেজ ডিলিট ----------------
+USERNAMES: dict = {}
+
+
+async def find_user(name: str) -> int | None:
+    """@username থেকে User ID বের করে।"""
+    name = name.lstrip("@").lower()
+    if PLAYER.ready:
+        try:
+            await ensure_connected(PLAYER.client)
+            entity = await PLAYER.client.get_entity(name)
+            return entity.id if type(entity).__name__ == "User" else None
+        except Exception as e:
+            print(f"[USERNAME ERR] {e!r}")
+    return USERNAMES.get(name)
+
+
+async def resolve_target(reply, args: list):
+    """(user_id, label, বাকি লেখা) দেয়। রিপ্লাই, @username বা ID, তিনটাই চলে।"""
+    if args and args[0].startswith("@"):
+        uid = await find_user(args[0])
+        return uid, esc(args[0]), args[1:]
+    if args and args[0].isdigit() and len(args[0]) > 4:
+        return int(args[0]), f"<code>{args[0]}</code>", args[1:]
+    if reply and reply.from_user:
+        return reply.from_user.id, reply.from_user.mention_html(), args
+    return None, "", args
+
+
+async def delete_last(chat_id, user_id) -> bool:
+    if not PLAYER.ready:
+        return False
+    await ensure_connected(PLAYER.client)
+    async for message in PLAYER.client.iter_messages(chat_id, from_user=user_id, limit=1):
+        await message.delete()
+        return True
+    return False
+
+
 async def purge_user(bot, chat_id, user_id=None, message_id=None) -> None:
     """User account (Telethon) দিয়ে একজনের সব মেসেজ মোছে।"""
     if not PLAYER.ready:
@@ -722,34 +760,42 @@ async def purge_user(bot, chat_id, user_id=None, message_id=None) -> None:
 
 @command()
 async def delete_cmd(update, context):
-    """রিপ্লাই + /del  |  রিপ্লাই + /delete all  |  /delete all USER_ID"""
+    """রিপ্লাই + /del কারণ  |  /del @user কারণ  |  /delete all @user কারণ"""
     msg, bot, chat = update.effective_message, context.bot, update.effective_chat
     if chat.type == "private":
         return await say(bot, chat.id, "এই কমান্ড গ্রুপে দিন।")
     name = msg.text.split()[0][1:].split("@")[0].lower()
-    args = [a.lower() for a in context.args]
-    everything = name == "deleteall" or "all" in args
+    args = list(context.args)
+    everything = name == "deleteall"
+    if args and args[0].lower() == "all":
+        everything, args = True, args[1:]
     reply = msg.reply_to_message
-    if not everything:
-        if not reply:
-            return await say(bot, chat.id, "যে মেসেজ মুছবেন সেটায় রিপ্লাই দিয়ে <code>/del</code> দিন।")
-        return await delete(bot, chat.id, reply.message_id)
-
-    uid = next((int(a) for a in args if a.isdigit()), None)
-    if reply:
-        sender = reply.sender_chat or reply.from_user
-        uid = sender.id
+    if reply and reply.forum_topic_created:
+        reply = None  # টপিকের ভেতরে এটা আসল রিপ্লাই না
+    by_reply = bool(reply) and not (args and (args[0].startswith("@") or args[0].isdigit()))
+    uid, label, words = await resolve_target(reply, args)
     if not uid:
-        return await say(bot, chat.id, "রিপ্লাই দিয়ে অথবা <code>/delete all USER_ID</code> লিখুন।")
-    if uid == chat.id or await is_admin(bot, chat.id, uid):
-        return await say(bot, chat.id, "⛔ অ্যাডমিনের সব মেসেজ মোছা যাবে না।")
+        return await say(bot, chat.id, "ইউজার পাওয়া যায়নি। রিপ্লাই, @username বা ID দিন।")
+    admin = uid == chat.id or await is_admin(bot, chat.id, uid)
+    if admin and (everything or not by_reply):
+        return await say(bot, chat.id, "⛔ অ্যাডমিনের ওপর এই কমান্ড চলবে না।")
     try:
-        await purge_user(bot, chat.id, uid, reply.message_id if reply else None)
-        text = f"🧹 <code>{uid}</code> এর সব মেসেজ মুছে দেওয়া হলো।"
+        if everything:
+            await purge_user(bot, chat.id, uid, reply.message_id if by_reply else None)
+            done = f"🧹 {label} এর সব মেসেজ মুছে দেওয়া হলো।"
+        elif by_reply:
+            await bot.delete_message(chat.id, reply.message_id)
+            done = f"🗑 {label} এর মেসেজ মুছে দেওয়া হলো।"
+        else:
+            found = await delete_last(chat.id, uid)
+            done = f"🗑 {label} এর শেষ মেসেজ মোছা হলো।" if found else f"{label} এর মেসেজ পাওয়া যায়নি।"
     except Exception as e:
-        print(f"[PURGE ERR] {e!r}")
-        text = "❌ করা যায়নি। গান বাজানোর অ্যাকাউন্টটাকে গ্রুপে <b>Delete messages</b> সহ Admin করুন।"
-    await say(bot, chat.id, text)
+        print(f"[DELETE ERR] {e!r}")
+        return await say(bot, chat.id, "❌ মোছা যায়নি। বট ও ইউজার অ্যাকাউন্টের Delete permission দেখুন।")
+    reason = esc(" ".join(words)) or "নিয়ম ভঙ্গ"
+    await say(bot, chat.id, f"{done}\nকারণ: {reason}", 30)
+    if not admin:
+        await add_warning(bot, chat.id, uid, label, reason)
 
 
 # ---------------- মডারেশন ----------------
@@ -776,13 +822,13 @@ async def mod_cmd(update, context):
     name = msg.text.split()[0][1:].split("@")[0].lower()
     args = list(context.args)
     reply = msg.reply_to_message if update.effective_chat.type != "private" else None
-    if reply and reply.from_user:
-        uid, label = reply.from_user.id, reply.from_user.mention_html()
-    elif args and args[0].isdigit():
-        uid = int(args.pop(0))
-        label = f"<code>{uid}</code>"
-    else:
-        return await say(bot, here, "মেসেজে রিপ্লাই দিন অথবা User ID দিন।")
+    if reply and reply.forum_topic_created:
+        reply = None
+    if args and (args[0].startswith("@") or (args[0].isdigit() and len(args[0]) > 4)):
+        reply = None  # নাম/ID দিলে সেটাই টার্গেট
+    uid, label, args = await resolve_target(reply, args)
+    if not uid:
+        return await say(bot, here, "ইউজার পাওয়া যায়নি। রিপ্লাই, @username বা ID দিন।")
     if name not in ("warnings", "warns", "unwarn", "unmute", "unban") and await is_admin(bot, group, uid):
         return await say(bot, here, "⛔ অ্যাডমিনের ওপর এই কমান্ড চলবে না।")
 
@@ -801,8 +847,6 @@ async def mod_cmd(update, context):
                 ok = await mute(bot, group, uid, WARN_MUTE_SECONDS)
                 text = (f"⚠️ {label} ওয়ার্নিং <b>{count}/{WARN_LIMIT}</b>"
                         + (" · ৫ মিনিট মেসেজ বন্ধ।" if ok else " · মিউট হয়নি, বটের permission দেখুন।"))
-                if args:
-                    text += f"\nকারণ: {esc(' '.join(args))}"
         elif name in ("warnings", "warns"):
             text = f"📊 {label}: ওয়ার্নিং {DB['warns'].get(key, 0)}/{WARN_LIMIT}, লিংক {DB['links'].get(key, 0)}/5"
         elif name == "unwarn":
@@ -832,6 +876,11 @@ async def mod_cmd(update, context):
     except Exception as e:
         print(f"[MOD ERR] {e}")
         text = "❌ করা যায়নি। বটের Admin permission চেক করুন।"
+    else:
+        if name == "mute" and args and re.fullmatch(r"\d+[smhd]", args[0].lower()):
+            args = args[1:]
+        if args and name in ("warn", "mute", "ban", "kick"):
+            text += f"\nকারণ: {esc(' '.join(args))}"
     await say(bot, here, text, 15)
 
 
@@ -953,6 +1002,8 @@ async def guard(update: Update, context):
         return
     if chat.type == "private":
         return await private_input(update, context)
+    if user.username:
+        USERNAMES[user.username.lower()] = user.id
     if msg.sender_chat and msg.sender_chat.id == chat.id:
         return
     if msg.is_automatic_forward or await is_admin(bot, chat.id, user.id):
@@ -1125,7 +1176,7 @@ async def start_cmd(update, context):
     if is_owner_msg(update):
         text += ("\n\n<b>Owner</b>\n/admin\n/play /link /pick /add /pause /resume /skip /stop /loop /queue /clearq\n"
                  "/playlist save|add|play|list|del\n/warn /unwarn /warnings /mute /unmute /kick /ban /unban\n"
-                 "/del /dlt /delete all\n/filter /filters /delfilter\n/setrules /group on|off")
+                 "/del /dlt /delete all (রিপ্লাই বা @username + কারণ)\n/filter /filters /delfilter\n/setrules /group on|off")
     await say(context.bot, update.effective_chat.id, text, 60)
 
 
@@ -1281,6 +1332,13 @@ async def health_server():
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
 
 
+def polling_error(error):
+    if isinstance(error, Conflict):
+        print("[CONFLICT] একই BOT_TOKEN দিয়ে আরেকটা বট চলছে (ডিপ্লয়ের সময় ১-২ মিনিট স্বাভাবিক)।")
+    else:
+        print(f"[POLL ERR] {error!r}")
+
+
 def build_app() -> Application:
     # concurrent_updates: গান নামানোর সময়ও গার্ড থেমে থাকবে না
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
@@ -1336,7 +1394,8 @@ async def main():
 
     async with app:
         # allowed_updates না দিলে বাটনের আপডেট বাদ পড়তে পারে
-        await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+        await app.updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES,
+                                        error_callback=polling_error)
         await app.start()
         print("[OK] Guard online")
         userbot = spawn(start_userbot(client, call))
