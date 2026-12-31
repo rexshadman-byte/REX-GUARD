@@ -19,8 +19,9 @@ from pytgcalls import PyTgCalls
 from pytgcalls.types import AudioQuality, MediaStream
 from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import Conflict
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
-from telethon import TelegramClient
+from telegram.ext import (Application, CallbackQueryHandler, ChatMemberHandler, CommandHandler,
+                          MessageHandler, filters)
+from telethon import TelegramClient, events
 from telethon.errors import AuthKeyDuplicatedError
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import DeleteParticipantHistoryRequest
@@ -45,7 +46,9 @@ STARTUP_DELAY = int(os.getenv("STARTUP_DELAY", "100"))
 WARN_MUTE_SECONDS = 300      # ওয়ার্নিং দিলে ৫ মিনিট মিউট
 WARN_LIMIT = 3               # ৩টা ওয়ার্নিং = ব্যান
 FILTER_REPLY_SECONDS = 60    # অটো রিপ্লাই কতক্ষণ থাকবে
-WELCOME_SECONDS = 10         # ওয়েলকাম কতক্ষণ থাকবে
+WELCOME_SECONDS = 300        # ওয়েলকাম ৫ মিনিট থাকবে
+FORWARD_MUTE_SECONDS = 600   # ফরোয়ার্ড দিলে ১০ মিনিট মিউট
+FORWARD_BURST = 5            # একসাথে ৫টা ফরোয়ার্ড = ওয়ার্নিং
 BRAND = "REX SHADMAN"
 LINE = "━━━━━━━━━━━━━━━━"
 # গান আটকালে Render Environment-এ AUDIO_QUALITY=LOW দিন (HIGH / MEDIUM / LOW)
@@ -229,6 +232,21 @@ async def watchdog(client):
 
 
 # ---------------- ডাউনলোড ----------------
+def clean_cookies() -> None:
+    """পেস্ট করার সময় ট্যাব স্পেস হয়ে গেলে বা লিংক ঢুকে গেলে ঠিক করে।"""
+    if not COOKIES_FILE.is_file():
+        return
+    lines = ["# Netscape HTTP Cookie File"]
+    for line in COOKIES_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = re.sub(r"\[([^\]]+)\]\(https?://[^)]*\)", r"\1", line.strip())
+        if not line or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+            continue
+        parts = line.split(None, 6)
+        if len(parts) >= 6:
+            lines.append("\t".join(parts + [""] * (7 - len(parts))))
+    COOKIES_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def prepare_cookies() -> None:
     try:
         b64 = os.getenv("YTDLP_COOKIES_B64", "").strip()
@@ -239,6 +257,7 @@ def prepare_cookies() -> None:
             COOKIES_FILE.write_bytes(base64.b64decode(b64))
     except Exception as e:
         print(f"[COOKIES WARN] {e}")
+    clean_cookies()
     size = COOKIES_FILE.stat().st_size if COOKIES_FILE.is_file() else 0
     print(f"[COOKIES] {size} bytes" if size else "[COOKIES] পাওয়া যায়নি")
 
@@ -247,9 +266,10 @@ def ytdlp(args: list, timeout=180) -> subprocess.CompletedProcess:
     base = ["yt-dlp", "--no-playlist", "--socket-timeout", "20"]
     if os.getenv("YTDLP_PROXY"):
         base += ["--proxy", os.getenv("YTDLP_PROXY")]
-    cookies = []
+    cookies, copy = [], COOKIES_FILE.with_name(f"cookies-{uuid.uuid4().hex[:8]}.txt")
     if COOKIES_FILE.is_file() and COOKIES_FILE.stat().st_size:
-        cookies = ["--cookies", str(COOKIES_FILE)]
+        shutil.copyfile(COOKIES_FILE, copy)  # একসাথে কয়েকটা ডাউনলোডে মূল ফাইল নষ্ট হবে না
+        cookies = ["--cookies", str(copy)]
     # YouTube "bot" বলে আটকালে অন্য player client দিয়ে আবার চেষ্টা (কিছু client কুকি নেয় না)
     attempts = [cookies,
                 cookies + ["--extractor-args", "youtube:player_client=tv,web_safari,mweb"],
@@ -259,6 +279,7 @@ def ytdlp(args: list, timeout=180) -> subprocess.CompletedProcess:
         if not proc.returncode or "not a bot" not in (proc.stderr or ""):
             break
         print("[YT BOT CHECK] অন্যভাবে চেষ্টা হচ্ছে...")
+    copy.unlink(missing_ok=True)
     return proc
 
 
@@ -321,6 +342,12 @@ def youtube_title(url: str) -> str | None:
         return None
 
 
+def same_song(wanted: str, found: str) -> bool:
+    """নামের অন্তত ৭০% শব্দ না মিললে অন্য গান ধরা হয়।"""
+    a, b = (set(re.findall(WORD + "+", x.lower())) for x in (wanted, found))
+    return bool(a) and len(a & b) / len(a) >= 0.7
+
+
 def fetch(query: str, title: str | None = None) -> dict:
     """YouTube ব্যর্থ হলে SoundCloud থেকে চেষ্টা করে।"""
     is_url = query.startswith(("http://", "https://"))
@@ -331,12 +358,14 @@ def fetch(query: str, title: str | None = None) -> dict:
         name = title if title and title != query else (youtube_title(query) if is_url else query)
         found = []
         for part in short_names(name) if name else []:
-            found = search(part, 3, "scsearch")
+            found = [r for r in search(part, 8, "scsearch") if same_song(part, r["title"])]
             if found:
                 break
         for item in found:
             try:
-                return download(item["url"])
+                track = download(item["url"])
+                track["title"] += " (SoundCloud)"
+                return track
             except Exception as e:
                 print(f"[SC FAIL] {e}")
         raise first
@@ -459,6 +488,20 @@ class Player:
                 await self.leave()
                 await asyncio.sleep(2)
 
+    async def tg_download(self, track) -> dict:
+        """টেলিগ্রামের অডিও/ভিডিও ফাইল নামায় (YouTube লাগে না)।"""
+        await ensure_connected(self.client)
+        chat_id, message_id = track["tg"]
+        message = await self.client.get_messages(chat_id, ids=message_id)
+        if not message or not message.file:
+            raise RuntimeError("ফাইলটা আর পাওয়া যাচ্ছে না।")
+        if (message.file.size or 0) > 100 * 1024 * 1024:
+            raise RuntimeError("ফাইল ১০০MB-এর বড়।")
+        folder = AUDIO_DIR / uuid.uuid4().hex[:10]
+        folder.mkdir(parents=True)
+        path = await message.download_media(file=str(folder / f"track{message.file.ext or ''}"))
+        return {"path": path, "thumb": None}
+
     async def leave(self):
         try:
             await asyncio.wait_for(self.call.leave_call(VC_CHAT_ID), 15)
@@ -477,7 +520,10 @@ class Player:
             finished = False
             try:
                 if not track.get("path"):
-                    meta = await asyncio.to_thread(fetch, track.get("url") or track["title"], track["title"])
+                    if track.get("tg"):
+                        meta = await self.tg_download(track)
+                    else:
+                        meta = await asyncio.to_thread(fetch, track.get("url") or track["title"], track["title"])
                     track.update(meta)
                 while self.action in (None, "replay"):
                     self.action, self.elapsed, self.paused = None, 0, False
@@ -534,6 +580,15 @@ async def play_now(update, context, query, label):
 @command()
 async def play_cmd(update, context):
     query = " ".join(context.args)
+    chat, reply = update.effective_chat, update.effective_message.reply_to_message
+    media = reply and (reply.audio or reply.voice or reply.video or reply.video_note or reply.document)
+    if media and not query and chat.type != "private":
+        if PLAYER.error:
+            return await say(context.bot, chat.id, f"❌ মিউজিক বন্ধ: {esc(PLAYER.error)}", 30)
+        title = getattr(media, "title", None) or getattr(media, "file_name", None) or "Telegram Audio"
+        PLAYER.add({"title": title, "duration": int(getattr(media, "duration", 0) or 0),
+                    "tg": (chat.id, reply.message_id), "by": who(update), "chat": chat.id}, now=True)
+        return await say(context.bot, chat.id, f"⏳ <b>{esc(title)}</b> চালু হচ্ছে...", 8)
     if not query:
         return await say(context.bot, update.effective_chat.id, "ব্যবহার: <code>/play গানের নাম</code>")
     await play_now(update, context, query, query)
@@ -858,6 +913,38 @@ async def rules_cmd(update, context):
 
 
 FLOOD: dict = defaultdict(lambda: deque(maxlen=6))
+FORWARDS: dict = defaultdict(deque)
+LAST_NOTICE: dict = {}
+SPAM_REGEX = re.compile(r"air\s*drop|claim\b.{0,15}(\$|bonus|reward|usdt)|welcome\s+bonus|free\s+(usdt|crypto|money)|"
+                        r"(binance|telegram).{0,20}(bonus|giveaway|reward)", re.IGNORECASE | re.DOTALL)
+
+
+def once(key, seconds=30) -> bool:
+    """একই ঘটনার জন্য বারবার নোটিশ/ওয়ার্নিং যেন না হয়।"""
+    if time.time() - LAST_NOTICE.get(key, 0) < seconds:
+        return False
+    LAST_NOTICE[key] = time.time()
+    return True
+
+
+async def add_warning(bot, chat_id, user_id, mention, reason, mute_for=WARN_MUTE_SECONDS):
+    key = f"{chat_id}:{user_id}"
+    count = DB["warns"].get(key, 0) + 1
+    DB["warns"][key] = count
+    save_db()
+    if count >= WARN_LIMIT:
+        try:
+            await bot.ban_chat_member(chat_id, user_id)
+            text = f"🚫 {mention} {count}/{WARN_LIMIT} ওয়ার্নিং, তাই ব্যান।"
+        except Exception as e:
+            print(f"[BAN ERR] {e}")
+            text = f"⚠️ {mention} ব্যান করা যায়নি, বটের permission দেখুন।"
+    else:
+        await mute(bot, chat_id, user_id, mute_for)
+        text = f"⚠️ {mention} ওয়ার্নিং <b>{count}/{WARN_LIMIT}</b>\nকারণ: {reason}"
+    await say(bot, chat_id, text, 30)
+
+
 
 
 async def guard(update: Update, context):
@@ -879,6 +966,31 @@ async def guard(update: Update, context):
 
     if cfg["locked"]:
         return await remove(None)
+    markup = msg.reply_markup.inline_keyboard if msg.reply_markup else []
+    buttons_text = " ".join(b.text for row in markup for b in row)
+    has_url_button = any(b.url or b.login_url or b.web_app for row in markup for b in row)
+    linked = bool(LINK_REGEX.search(text)) or any(
+        e.type in ("url", "text_link") for e in list(msg.entities or []) + list(msg.caption_entities or []))
+    if has_url_button or (SPAM_REGEX.search(f"{text} {buttons_text}") and (linked or msg.forward_origin or msg.via_bot)):
+        await delete(bot, chat.id, msg.message_id)
+        if once(("spam", chat.id, user.id)):
+            await add_warning(bot, chat.id, user.id, mention, "স্প্যাম/বিজ্ঞাপন মেসেজ")
+        return
+    if cfg["forward"] and msg.forward_origin and not update.edited_message:
+        await delete(bot, chat.id, msg.message_id)
+        stamps = FORWARDS[(chat.id, user.id)]
+        now = time.time()
+        stamps.append(now)
+        while now - stamps[0] > 30:
+            stamps.popleft()
+        if len(stamps) >= FORWARD_BURST:
+            if once(("burst", chat.id, user.id)):
+                await add_warning(bot, chat.id, user.id, mention, "একসাথে অনেক ফরোয়ার্ড", FORWARD_MUTE_SECONDS)
+        elif once(("forward", chat.id, user.id)):
+            ok = await mute(bot, chat.id, user.id, FORWARD_MUTE_SECONDS)
+            await say(bot, chat.id, f"⛔ {mention} ফরোয়ার্ড মেসেজ নিষেধ!"
+                      + (" ১০ মিনিট মিউট।" if ok else "") + "\nআবার করলে অ্যাডমিন সরাসরি ব্যান করে দিবে।", 60)
+        return
     if cfg["flood"] and not update.edited_message:
         stamps = FLOOD[(chat.id, user.id)]
         stamps.append(time.time())
@@ -889,8 +1001,6 @@ async def guard(update: Update, context):
     if cfg["badword"] and any(r.search(text) for r in BAD_REGEXES):
         await mute(bot, chat.id, user.id, 600)
         return await remove(f"🔇 {mention} অশ্লীল ভাষার জন্য ১০ মিনিট মিউট।")
-    if cfg["forward"] and msg.forward_origin:
-        return await remove(f"⛔ {mention} ফরোয়ার্ড মেসেজ এলাউ না।")
     entities = list(msg.entities or []) + list(msg.caption_entities or [])
     if cfg["links"] and (LINK_REGEX.search(text) or any(e.type in ("url", "text_link") for e in entities)):
         key = f"{chat.id}:{user.id}"
@@ -914,14 +1024,18 @@ async def guard(update: Update, context):
 
 
 # ---------------- ওয়েলকাম ও সার্ভিস মেসেজ ----------------
+WELCOMED: dict = {}
+
+
 async def send_welcome(bot, chat_id, member):
-    rules = DB["rules"]
-    if len(rules) > 600:
-        rules = rules[:600] + "…"
-    text = (f"👑 <b>WELCOME TO {BRAND} API COMMUNITY</b>\n{LINE}\n"
-            f"🌟 {member.mention_html()}\n🆔 User ID: <code>{member.id}</code>\n\n"
-            f"💐 আমাদের সাথে জয়েন করার জন্য ধন্যবাদ!\nসকল নিয়মকানুন মেনে চলবেন।\n\n"
-            f"📌 <b>Rules</b>\n{esc(rules)}\n{LINE}\n✨ <i>By {BRAND}</i>")
+    if not DB["cfg"]["welcome"] or member.id == bot.id:
+        return
+    if time.time() - WELCOMED.get((chat_id, member.id), 0) < 60:
+        return  # দুই রকম আপডেট এলেও একবারই
+    WELCOMED[(chat_id, member.id)] = time.time()
+    print(f"[JOIN] {member.id}")
+    text = (f"👑 <b>WELCOME TO {BRAND} COMMUNITY</b>\n{LINE}\n"
+            f"👤 Name: {member.mention_html()}\n🆔 ID: <code>{member.id}</code>\n{LINE}")
     msg = None
     try:
         photos = await bot.get_user_profile_photos(member.id, limit=1)
@@ -931,8 +1045,19 @@ async def send_welcome(bot, chat_id, member):
         print(f"[WELCOME PHOTO] {e}")
     if msg:
         expire(bot, chat_id, msg.message_id, WELCOME_SECONDS)
-    else:  # প্রোফাইল ছবি না থাকলে বা hide করা থাকলে
+    else:  # ছবি না থাকলে শুধু লেখা
         await say(bot, chat_id, text, WELCOME_SECONDS)
+
+
+async def member_update(update, context):
+    """join লেখা না এলেও (বড় গ্রুপ, লিংক, approve) এটা কাজ করে।"""
+    change = update.chat_member
+
+    def inside(m):
+        return m.status in ("member", "administrator", "creator") or (m.status == "restricted" and m.is_member)
+
+    if not inside(change.old_chat_member) and inside(change.new_chat_member):
+        await send_welcome(context.bot, change.chat.id, change.new_chat_member.user)
 
 
 async def service(update, context):
@@ -940,10 +1065,8 @@ async def service(update, context):
     msg, chat, bot = update.effective_message, update.effective_chat, context.bot
     if DB["cfg"]["clean"]:
         await delete(bot, chat.id, msg.message_id)
-    if DB["cfg"]["welcome"]:
-        for member in msg.new_chat_members or []:
-            if not member.is_bot:
-                await send_welcome(bot, chat.id, member)
+    for member in msg.new_chat_members or []:
+        await send_welcome(bot, chat.id, member)
 
 
 # ---------------- অ্যাডমিন প্যানেল ----------------
@@ -1104,6 +1227,24 @@ async def on_error(update, context):
 
 
 # ---------------- চালু ----------------
+async def bot_spam(event):
+    try:
+        sender = await event.get_sender()
+        if not getattr(sender, "bot", False) or sender.id == PLAYER.bot.id:
+            return
+        if await is_admin(PLAYER.bot, VC_CHAT_ID, sender.id):
+            return
+        rows = getattr(event.message.reply_markup, "rows", None) or []
+        items = [b for row in rows for b in row.buttons]
+        spam = SPAM_REGEX.search(" ".join([event.raw_text or ""] + [b.text for b in items]))
+        if spam or any(getattr(b, "url", None) for b in items):
+            await event.delete()
+        if spam:
+            await event.client.edit_permissions(VC_CHAT_ID, sender, view_messages=False)
+    except Exception as e:
+        print(f"[BOT SPAM ERR] {e!r}")
+
+
 async def start_userbot(client, call):
     """মিউজিক অ্যাকাউন্ট আলাদা চালু হয়; এটা ব্যর্থ হলেও গার্ড চলতে থাকে।"""
     try:
@@ -1112,6 +1253,8 @@ async def start_userbot(client, call):
         if not await client.is_user_authorized():
             raise RuntimeError(SESSION_DEAD)
         await client.get_dialogs()  # group entity cache
+        for kind in (events.NewMessage, events.MessageEdited):
+            client.add_event_handler(bot_spam, kind(chats=VC_CHAT_ID))
         await call.start()
         PLAYER.ready = True
         spawn(watchdog(client))
@@ -1142,6 +1285,7 @@ def build_app() -> Application:
     # concurrent_updates: গান নামানোর সময়ও গার্ড থেমে থাকবে না
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(MessageHandler(filters.StatusUpdate.ALL, service))
+    app.add_handler(ChatMemberHandler(member_update, ChatMemberHandler.CHAT_MEMBER))
     commands = {
         "start": start_cmd, "admin": admin_cmd, "play": play_cmd, "link": link_cmd, "add": add_cmd,
         "pick": pick_cmd, "search": search_cmd, "queue": queue_cmd, "playlist": playlist_cmd,
